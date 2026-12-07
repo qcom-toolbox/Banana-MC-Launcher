@@ -1,12 +1,17 @@
 /* mc - Minecraft versions: download and run (see mc.h). */
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <jni.h>
 #include "hash.h"
 #include "json.h"
@@ -351,12 +356,12 @@ const char* mc_lwjgl_dir(void) {
     return NULL;
 }
 
-/* Mesa's libOSMesa.so for the game's OpenGL 3.3: the system Mesa runtime (the
- * mesa package of Banana_OS-mesa.iso: /lib/libOSMesa.so, a link to the one in
- * /apps/mesa) before java.bpk's copy beside the JDK. The runtime has the GPU
- * drivers in it - crocus and iris for Intel (they take /dev/dri/card0, which
- * `gpu3d on` opens) and VirGL in a VM - and falls back to softpipe itself;
- * java's copy draws on the processor only. (NULL: none found) */
+/* Mesa's libOSMesa.so for the game's OpenGL: the system Mesa runtime (the
+ * mesa package: /lib/libOSMesa.so, a link to the one in /apps/mesa) before
+ * java.bpk's copy beside the JDK (/usr/java/lib). Today's java.bpk carries
+ * the same build as the runtime, GPU drivers and all: radeonsi and r600 for
+ * Radeons (`gpu experimental on`), iris and crocus for Intel, VirGL in a VM,
+ * softpipe on the processor otherwise. (NULL: none found) */
 const char* mc_gl_library(void) {
     static const char* const libs[] = { "/lib/libOSMesa.so", "/usr/lib/libOSMesa.so", "/apps/mesa/libOSMesa.so",
                                         "/mnt/usb/lib/libOSMesa.so", "/mnt/virtio/lib/libOSMesa.so", "/mnt/sata/lib/libOSMesa.so",
@@ -394,14 +399,8 @@ void mc_preflight(char* out, int cap) {
         NOTE("No LWJGL for Banana OS (/usr/java/lwjgl, from java.bpk): the game stops when it opens its window.\n");
     if (!getenv("BGL3_LIBRARY")) {                 /* (a set one wins: these notes are about the search) */
         const char* gl = mc_gl_library();
-        if (!gl) {
-            NOTE("No OpenGL (libOSMesa.so) found: install java.bpk, or the mesa package of a Banana_OS-mesa.iso.\n");
-        } else if (jh) {
-            char beside[300];
-            beside_jdk(jh, "lib/libOSMesa.so", beside, sizeof(beside));
-            if (!strcmp(gl, beside))
-                NOTE("OpenGL is java.bpk's copy, which draws on the processor: the mesa package (Banana_OS-mesa.iso) adds the GPU drivers (Intel crocus/iris, VirGL); gpu3d on turns an Intel GPU on.\n");
-        }
+        if (!gl)
+            NOTE("No OpenGL (libOSMesa.so) found: install java.bpk (pkg install java.bpk), or the mesa package.\n");
     }
 #undef NOTE
 }
@@ -955,8 +954,35 @@ static void* run_jvm(void* arg) {
 
 static int jvm_started;
 
-int mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap) {
-    if (jvm_started) { snprintf(err, (size_t)ecap, "Java runs once per launcher: close the launcher and open it again"); return -1; }
+/* the JVM on a thread with a big stack, as the java app does; blocks until
+ * the game ends (and System.exit, which the game calls, ends the process) */
+static int run_here(run_t* r) {
+    jvm_started = 1;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 8u << 20);
+    pthread_t t;
+    if (pthread_create(&t, &at, run_jvm, r) != 0) {
+        snprintf(r->err, (size_t)r->ecap, "cannot start the JVM's thread");
+        r->result = -1;
+    } else {
+        pthread_join(t, NULL);
+    }
+    return r->result;
+}
+
+static void run_free(run_t* r) {
+    sv_free(&r->jvm);
+    sv_free(&r->game);
+}
+
+/* installs version `id` and works out how to start it: the JVM's options,
+ * the main class and the game's arguments into r (run_free it); the log's
+ * header is written, the current folder is the game's. 0, or -1 with err */
+static int prepare(const char* id, const char* user, int ram_mb, run_t* r, char* err, int ecap) {
+    memset(r, 0, sizeof(*r));
+    r->err = err;
+    r->ecap = ecap;
     if (!mc_valid_name(user)) { snprintf(err, (size_t)ecap, "the name must be 3-16 letters, digits or _"); return -1; }
     const char* jh = mc_java_home();
     if (!jh) { snprintf(err, (size_t)ecap, "no Java: install java.bpk (pkg install java.bpk) - it goes to /usr/java"); return -1; }
@@ -977,11 +1003,9 @@ int mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap) {
      * itself loads from its folder (the -D options further down) */
     const char* lwjgl = mc_lwjgl_dir();
     snprintf(natives, sizeof(natives), "%s/natives", mc_root);
-    /* OpenGL 3.3 (Mesa's libOSMesa.so): the system Mesa runtime first (the
-     * mesa package: /lib/libOSMesa.so) - it has the GPU drivers in it (crocus
-     * and iris for Intel, once `gpu3d on` opened /dev/dri/card0; VirGL in a
-     * VM) and falls back to softpipe itself - and java's own copy beside the
-     * JDK, which is softpipe only, after that. BGL3_LIBRARY, if set, wins */
+    /* OpenGL (Mesa's libOSMesa.so, with its GPU drivers): the system Mesa
+     * runtime first, then java.bpk's copy (mc_gl_library). BGL3_LIBRARY, if
+     * set, wins */
     if (!getenv("BGL3_LIBRARY")) {
         const char* gl = mc_gl_library();
         if (gl) setenv("BGL3_LIBRARY", gl, 1);
@@ -1008,63 +1032,59 @@ int mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap) {
         { NULL, NULL },
     };
 
-    static run_t r;
-    memset(&r, 0, sizeof(r));
-    r.java_home = jh;
-    r.err = err;
-    r.ecap = ecap;
-    snprintf(r.main_class, sizeof(r.main_class), "%s", main_class);
+    r->java_home = jh;
+    snprintf(r->main_class, sizeof(r->main_class), "%s", main_class);
     char s[400];
     snprintf(s, sizeof(s), "-Xmx%dM", ram_mb);
-    sv_add(&r.jvm, strdup(s));
-    sv_add(&r.jvm, strdup("-Xss2M"));
+    sv_add(&r->jvm, strdup(s));
+    sv_add(&r->jvm, strdup("-Xss2M"));
     /* "arguments.jvm" (1.13+) or the old defaults; -cp is ours to set */
     strv vj = { 0 };
     jv* args = jget(p.json, "arguments");
     if (jget(args, "jvm")) add_args(&vj, jget(args, "jvm"), vars);
     for (int i = 0; i < vj.n; i++) {
         if (!strcmp(vj.v[i], "-cp") || !strcmp(vj.v[i], "-classpath")) { i++; continue; }
-        if (vj.v[i][0] == '-' && (vj.v[i][1] == 'D' || vj.v[i][1] == 'X')) { sv_add(&r.jvm, vj.v[i]); vj.v[i] = NULL; }
+        if (vj.v[i][0] == '-' && (vj.v[i][1] == 'D' || vj.v[i][1] == 'X')) { sv_add(&r->jvm, vj.v[i]); vj.v[i] = NULL; }
     }
     sv_free(&vj);
     const char* libs = lwjgl ? lwjgl : natives;
-    snprintf(s, sizeof(s), "-Djava.library.path=%s", libs);                 sv_add(&r.jvm, strdup(s));
-    snprintf(s, sizeof(s), "-Dorg.lwjgl.librarypath=%s", libs);             sv_add(&r.jvm, strdup(s));
-    sv_add(&r.jvm, strdup("-Dminecraft.launcher.brand=" LAUNCHER_NAME));
-    sv_add(&r.jvm, strdup("-Dminecraft.launcher.version=" LAUNCHER_VER));
-    sv_add(&r.jvm, strdup("-Dfile.encoding=UTF-8"));
+    snprintf(s, sizeof(s), "-Djava.library.path=%s", libs);                 sv_add(&r->jvm, strdup(s));
+    snprintf(s, sizeof(s), "-Dorg.lwjgl.librarypath=%s", libs);             sv_add(&r->jvm, strdup(s));
+    sv_add(&r->jvm, strdup("-Dminecraft.launcher.brand=" LAUNCHER_NAME));
+    sv_add(&r->jvm, strdup("-Dminecraft.launcher.version=" LAUNCHER_VER));
+    sv_add(&r->jvm, strdup("-Dfile.encoding=UTF-8"));
     /* LWJGL knows Linux, macOS, Windows and FreeBSD - not "Banana OS" -
      * and Banana OS's LWJGL is built as a Linux one */
-    sv_add(&r.jvm, strdup("-Dos.name=Linux"));
+    sv_add(&r->jvm, strdup("-Dos.name=Linux"));
     /* jemalloc has no Banana OS build: LWJGL's malloc is the C library's */
-    sv_add(&r.jvm, strdup("-Dorg.lwjgl.system.allocator=system"));
+    sv_add(&r->jvm, strdup("-Dorg.lwjgl.system.allocator=system"));
     /* LWJGL 2 versions: lwjgl2.jar's class loader is the system one (it
      * rewrites calls with the JDK's own ASM) */
     if (p.lwjgl2) {
-        sv_add(&r.jvm, strdup("-Djava.system.class.loader=banana.lwjgl2.Loader"));
-        sv_add(&r.jvm, strdup("--add-exports=java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED"));
+        sv_add(&r->jvm, strdup("-Djava.system.class.loader=banana.lwjgl2.Loader"));
+        sv_add(&r->jvm, strdup("--add-exports=java.base/jdk.internal.org.objectweb.asm=ALL-UNNAMED"));
     }
-    sv_add(&r.jvm, strdup("-Dsun.java.launcher=SUN_STANDARD"));
-    snprintf(s, sizeof(s), "-Dsun.java.command=%s", main_class);             sv_add(&r.jvm, strdup(s));
-    if (p.log_arg[0]) sv_add(&r.jvm, subst(p.log_arg, vars));
+    sv_add(&r->jvm, strdup("-Dsun.java.launcher=SUN_STANDARD"));
+    snprintf(s, sizeof(s), "-Dsun.java.command=%s", main_class);             sv_add(&r->jvm, strdup(s));
+    if (p.log_arg[0]) sv_add(&r->jvm, subst(p.log_arg, vars));
     /* more JVM options, for looking into problems: MC_JVM_OPTS="-Dx=y -Xlog:..." */
     const char* extra = getenv("MC_JVM_OPTS");
     if (extra && extra[0]) {
         char* all = strdup(extra);
         char* sp = NULL;
-        for (char* t = all ? strtok_r(all, " ", &sp) : NULL; t; t = strtok_r(NULL, " ", &sp)) sv_add(&r.jvm, strdup(t));
+        for (char* t = all ? strtok_r(all, " ", &sp) : NULL; t; t = strtok_r(NULL, " ", &sp)) sv_add(&r->jvm, strdup(t));
         free(all);
     }
     size_t cpn = strlen(p.classpath) + 32;
     char* cp = (char*)malloc(cpn);
-    if (cp) { snprintf(cp, cpn, "-Djava.class.path=%s", p.classpath); sv_add(&r.jvm, cp); }
+    if (cp) { snprintf(cp, cpn, "-Djava.class.path=%s", p.classpath); sv_add(&r->jvm, cp); }
 
     if (jget(args, "game")) {
-        add_args(&r.game, jget(args, "game"), vars);
+        add_args(&r->game, jget(args, "game"), vars);
     } else if (jstr(p.json, "minecraftArguments")) {
         char* all = subst(jstr(p.json, "minecraftArguments"), vars);
         char* sp = NULL;
-        for (char* t = all ? strtok_r(all, " ", &sp) : NULL; t; t = strtok_r(NULL, " ", &sp)) sv_add(&r.game, strdup(t));
+        for (char* t = all ? strtok_r(all, " ", &sp) : NULL; t; t = strtok_r(NULL, " ", &sp)) sv_add(&r->game, strdup(t));
         free(all);
     }
 
@@ -1073,9 +1093,9 @@ int mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap) {
         fprintf(lf, "Banana OS Minecraft launcher %s - %s as %s (offline), JDK %s\n", LAUNCHER_VER, id, user, jh);
         const char* gl = getenv("BGL3_LIBRARY");
         if (gl && gl[0]) fprintf(lf, "OpenGL: %s\n", gl);
-        log_line(lf, "JVM options", &r.jvm);
-        fprintf(lf, "main class: %s\n", r.main_class);
-        log_line(lf, "game arguments", &r.game);
+        log_line(lf, "JVM options", &r->jvm);
+        fprintf(lf, "main class: %s\n", r->main_class);
+        log_line(lf, "game arguments", &r->game);
         fprintf(lf, "----\n");
         fclose(lf);
     }
@@ -1083,21 +1103,155 @@ int mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap) {
 
     /* the game in its folder, as the official launcher starts it: its log
      * settings write logs/latest.log there (a relative path) */
-    if (chdir(mc_root) != 0) { snprintf(err, (size_t)ecap, "cannot go into %s", mc_root); return -1; }
+    if (chdir(mc_root) != 0) { run_free(r); snprintf(err, (size_t)ecap, "cannot go into %s", mc_root); return -1; }
+    return 0;
+}
 
-    /* the JVM on a thread with a big stack, as the java app does */
-    jvm_started = 1;
-    pthread_attr_t at;
-    pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, 8u << 20);
-    pthread_t t;
-    if (pthread_create(&t, &at, run_jvm, &r) != 0) {
-        snprintf(err, (size_t)ecap, "cannot start the JVM's thread");
-        r.result = -1;
-    } else {
-        pthread_join(t, NULL);
+int mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap) {
+    if (jvm_started) { snprintf(err, (size_t)ecap, "Java runs once per launcher: close the launcher and open it again"); return -1; }
+    static run_t r;
+    if (prepare(id, user, ram_mb, &r, err, ecap)) return -1;
+    int res = run_here(&r);
+    run_free(&r);
+    return res;
+}
+
+/* ── the game in a process of its own ──────────────────────────────── *
+ * Banana OS has had Unix processes since build 238 (64-bit: fork, execve,
+ * posix_spawn, waitpid). The launcher starts itself again with --run and a
+ * file that says what to run; that process loads the JVM. So the launcher
+ * stays responsive, can stop the game, and can start one again after it ends
+ * (a JVM can be created only once per process). Older systems, and the
+ * 32-bit one (no fork there), run the game in the launcher as before. */
+
+#define RUN_MAGIC "banana-launcher-run 1"
+
+extern char** environ;                  /* (unistd.h has it on Banana OS; glibc wants _GNU_SOURCE) */
+
+static int write_run_file(const char* path, const run_t* r, char* err, int ecap) {
+    for (int k = 0; k < 2; k++) {
+        const strv* a = k ? &r->game : &r->jvm;
+        for (int i = 0; i < a->n; i++)
+            if (strchr(a->v[i], '\n')) { snprintf(err, (size_t)ecap, "an argument has a line break: %.60s", a->v[i]); return -1; }
     }
-    sv_free(&r.jvm);
-    sv_free(&r.game);
-    return r.result;
+    FILE* f = fopen(path, "w");
+    if (!f) { snprintf(err, (size_t)ecap, "cannot write %s", path); return -1; }
+    const char* gl = getenv("BGL3_LIBRARY");
+    fprintf(f, RUN_MAGIC "\nhome %s\nmain %s\ngl %s\ncwd %s\n", r->java_home, r->main_class, gl ? gl : "", mc_root);
+    for (int i = 0; i < r->jvm.n; i++) fprintf(f, "J %s\n", r->jvm.v[i]);
+    for (int i = 0; i < r->game.n; i++) fprintf(f, "G %s\n", r->game.v[i]);
+    if (fclose(f) != 0) { snprintf(err, (size_t)ecap, "cannot write %s", path); return -1; }
+    return 0;
+}
+
+const char* mc_self(const char* argv0) {
+    static char p[400];
+    ssize_t n = readlink("/proc/self/exe", p, sizeof(p) - 1);
+    if (n > 0) {
+        p[n] = 0;
+        if (p[0] == '/' && file_size(p) > 0) return p;
+    }
+    if (argv0 && argv0[0] == '/' && file_size(argv0) > 0) return argv0;
+    /* where `pkg install` puts the app (kernel/pkg.c: /apps/<app>/app-<cpu>) */
+    static const char* const guesses[] = { "/apps/mclauncher/app-x86_64", "/apps/mclauncher/mclauncher", NULL };
+    for (int i = 0; guesses[i]; i++) if (file_size(guesses[i]) > 0) return guesses[i];
+    return NULL;
+}
+
+/* starts `self --run <file>` with its output into the log: its pid, or -1 */
+static int spawn_game(const char* self, const char* runfile) {
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa)) return -1;
+    posix_spawn_file_actions_addopen(&fa, 1, g_log, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    char* argv[] = { (char*)self, (char*)"--run", (char*)runfile, NULL };
+    pid_t pid = -1;
+    int e = posix_spawn(&pid, self, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    return e == 0 && pid > 0 ? (int)pid : -1;
+}
+
+int mc_launch(const char* id, const char* user, int ram_mb, const char* self, int* pid, char* err, int ecap) {
+    *pid = 0;
+    if (!self && jvm_started) { snprintf(err, (size_t)ecap, "Java runs once per launcher: close the launcher and open it again"); return -1; }
+    static run_t r;
+    if (prepare(id, user, ram_mb, &r, err, ecap)) return -1;
+    if (self) {
+        char runfile[300];
+        snprintf(runfile, sizeof(runfile), "%s/banana-launcher.run", mc_root);
+        if (write_run_file(runfile, &r, err, ecap) == 0) {
+            mc_status("Starting Java...");
+            int p = spawn_game(self, runfile);
+            if (p > 0) {
+                run_free(&r);
+                *pid = p;
+                mc_status("Minecraft is running");
+                return 0;
+            }
+        }
+        err[0] = 0;                         /* no processes here: run it in this one */
+    }
+    if (jvm_started) { run_free(&r); snprintf(err, (size_t)ecap, "Java runs once per launcher: close the launcher and open it again"); return -1; }
+    int res = run_here(&r);
+    run_free(&r);
+    return res;
+}
+
+int mc_wait(int pid, char* err, int ecap) {
+    int st = 0;
+    pid_t w;
+    do w = waitpid((pid_t)pid, &st, 0); while (w < 0 && errno == EINTR);
+    if (w < 0) { snprintf(err, (size_t)ecap, "lost the game's process (%d)", pid); return -1; }
+    if (WIFSIGNALED(st)) {
+        int sig = WTERMSIG(st);
+        if (sig == SIGTERM || sig == SIGKILL) snprintf(err, (size_t)ecap, "Minecraft was stopped.");
+        else snprintf(err, (size_t)ecap, "Minecraft crashed (signal %d, see the log)", sig);
+        return -1;
+    }
+    int code = WEXITSTATUS(st);
+    if (code == 0) return 0;
+    /* (Java ends with 128 + the signal when a signal stops it) */
+    if (code == 128 + SIGTERM || code == 128 + SIGKILL) { snprintf(err, (size_t)ecap, "Minecraft was stopped."); return -1; }
+    if (code == 2) snprintf(err, (size_t)ecap, "Java could not start the game (see the log)");
+    else if (code == 127) snprintf(err, (size_t)ecap, "the game's process could not start the launcher's program");
+    else snprintf(err, (size_t)ecap, "Minecraft stopped with an error (code %d, see the log)", code);
+    return -1;
+}
+
+int mc_stop(int pid, int hard) {
+    return pid > 0 ? kill((pid_t)pid, hard ? SIGKILL : SIGTERM) : -1;
+}
+
+int mc_run(const char* runfile) {
+    char err[300] = "";
+    static run_t r;
+    memset(&r, 0, sizeof(r));
+    r.err = err;
+    r.ecap = sizeof(err);
+    r.result = -1;
+    char* d = read_file(runfile, NULL);
+    if (!d || strncmp(d, RUN_MAGIC "\n", sizeof(RUN_MAGIC))) {
+        fprintf(stderr, "launcher: cannot read %s\n", runfile);
+        free(d);
+        return 2;
+    }
+    static char home[300], cwd[300];
+    char* sp = NULL;
+    for (char* l = strtok_r(d + sizeof(RUN_MAGIC), "\n", &sp); l; l = strtok_r(NULL, "\n", &sp)) {
+        if (!strncmp(l, "home ", 5))      snprintf(home, sizeof(home), "%s", l + 5);
+        else if (!strncmp(l, "main ", 5)) snprintf(r.main_class, sizeof(r.main_class), "%s", l + 5);
+        else if (!strncmp(l, "gl ", 3))   { if (l[3]) setenv("BGL3_LIBRARY", l + 3, 1); }
+        else if (!strncmp(l, "cwd ", 4))  snprintf(cwd, sizeof(cwd), "%s", l + 4);
+        else if (!strncmp(l, "J ", 2))    sv_add(&r.jvm, strdup(l + 2));
+        else if (!strncmp(l, "G ", 2))    sv_add(&r.game, strdup(l + 2));
+    }
+    free(d);
+    r.java_home = home;
+    if (!home[0] || !r.main_class[0]) { fprintf(stderr, "launcher: %s is incomplete\n", runfile); run_free(&r); return 2; }
+    if (cwd[0] && chdir(cwd) != 0) { fprintf(stderr, "launcher: cannot go into %s\n", cwd); run_free(&r); return 2; }
+    int res = run_here(&r);
+    if (res) fprintf(stderr, "launcher: %s\n", err);
+    run_free(&r);
+    /* (a JVM that could not start at all: 2, so the launcher can say so) */
+    return res == 0 ? 0 : !strncmp(err, "the JVM could not start", 23) || !strncmp(err, "cannot load the JVM", 19) ? 2 : 1;
 }

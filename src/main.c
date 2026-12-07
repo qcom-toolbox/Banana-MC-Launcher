@@ -1,6 +1,8 @@
 /* Minecraft launcher for Banana OS: pick a version and a player name, press
- * Play. Downloads the game into ~/.minecraft and runs it in this app's own
- * JVM (OpenJDK 17 from ports/openjdk). Offline accounts only for now. */
+ * Play. Downloads the game into ~/.minecraft and runs it in a JVM (OpenJDK 17
+ * from ports/openjdk) in a process of its own - this app started again with
+ * --run - or, where Banana OS has no processes, in this one. Offline
+ * accounts only for now. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +52,11 @@ static int shown[4096], nshown, sel = -1, scroll;
 static int name_focus;
 static char logtail[4096];
 static unsigned last_log;
+
+/* the game's process (0: none, or the game ran in this one) */
+static const char* g_self;
+static volatile int g_pid;
+static int g_stops;                     /* Stop presses: the second one is hard */
 
 /* ── drawing helpers ───────────────────────────────────────────────── */
 
@@ -172,7 +179,17 @@ static int g_play;     /* 1: play, 0: download only */
 static int bg_play(void* a) {
     (void)a;
     char err[300] = "";
-    int r = g_play ? mc_play(sel_id, name, ram, err, sizeof(err)) : mc_install(sel_id, err, sizeof(err));
+    int r, pid = 0;
+    if (g_play) {
+        r = mc_launch(sel_id, name, ram, g_self, &pid, err, sizeof(err));
+        if (!r && pid > 0) {
+            g_pid = pid;
+            r = mc_wait(pid, err, sizeof(err));
+            g_pid = 0;
+        }
+    } else {
+        r = mc_install(sel_id, err, sizeof(err));
+    }
     if (r) {
         snprintf(g_msg, sizeof(g_msg), "%s", err);
         g_state = ST_ERROR;
@@ -201,6 +218,7 @@ static void start(int play) {
     save_cfg();
     g_msg[0] = 0;
     g_play = play;
+    g_stops = 0;
     g_state = play ? ST_RUNNING : ST_BUSY;
     if (banana_thread(bg_play, NULL) < 0) {
         snprintf(g_msg, sizeof(g_msg), "Cannot start a thread.");
@@ -330,7 +348,10 @@ static void draw(void) {
     const char* label = g_state == ST_RUNNING ? "Playing..." : g_state == ST_BUSY ? "Downloading..." : "PLAY";
     int dw = 120;
     button(RX, y, RW - dw - 10, 50, label, busy() ? C_ROW_HI : C_GREEN, busy() ? C_DIM : 0xFFFFFFu, 18);
-    button(RX + RW - dw, y, dw, 50, "Download", C_ROW_HI, busy() ? C_DIM : C_TEXT, 13);
+    if (g_pid > 0)                                                  /* the game in its own process */
+        button(RX + RW - dw, y, dw, 50, g_stops ? "Force stop" : "Stop", 0x6B2A26u, 0xFFFFFFu, 13);
+    else
+        button(RX + RW - dw, y, dw, 50, "Download", C_ROW_HI, busy() ? C_DIM : C_TEXT, 13);
     if (sel >= 0) {
         snprintf(s, sizeof(s), "%s", mc_versions[shown[sel]].id);
         text_fit(RX + 12, y + 52 - 16, SANS, 11, s, RW - dw - 30, busy() ? C_DIM : 0xCFEFC8u);
@@ -412,7 +433,12 @@ static void click(int mx, int my) {
     if (in(mx, my, RX + 120, y_ram(), 32, 32)) { ram = ram < 16384 ? (ram < 1024 ? 1024 : ram + 512) : 16384; return; }
     int dw = 120;
     if (in(mx, my, RX, y_play(), RW - dw - 10, 50)) { start(1); return; }
-    if (in(mx, my, RX + RW - dw, y_play(), dw, 50)) { start(0); return; }
+    if (in(mx, my, RX + RW - dw, y_play(), dw, 50)) {
+        int pid = g_pid;
+        if (pid > 0) { mc_stop(pid, g_stops++ > 0); return; }
+        start(0);
+        return;
+    }
 }
 
 static void key(int k) {
@@ -441,8 +467,14 @@ static void key(int k) {
     else if (k == '\n' || k == '\r') start(1);
 }
 
-int main(void) {
+int main(int argc, char** argv) {
     char err[200];
+    /* the game's own process: the launcher started again (mc_launch) */
+    if (argc == 3 && !strcmp(argv[1], "--run")) {
+        if (mc_init(err, sizeof(err))) { fprintf(stderr, "launcher: %s\n", err); return 2; }
+        return mc_run(argv[2]);
+    }
+    g_self = mc_self(argc > 0 ? argv[0] : NULL);
     if (bwin_open(&win, "Minecraft Launcher", 760, 500) != 0) {
         printf("The Minecraft launcher is a desktop app: start the desktop first (startx).\n");
         return 1;
@@ -466,7 +498,7 @@ int main(void) {
             case BANANA_EV_CLOSE:
                 save_cfg();
                 bwin_close(&win);
-                exit(0);                /* also ends a running game */
+                exit(0);                /* (a game in its own process plays on; one in this process ends) */
             case BANANA_EV_MOUSE_DOWN: if (ev.button == 1) click(ev.x, ev.y); break;
             case BANANA_EV_KEY:        key(ev.key); break;
             case BANANA_EV_WHEEL:

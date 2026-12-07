@@ -1,6 +1,7 @@
 /* mc - Minecraft: the version list, downloading a version (client, libraries,
  * assets) the way the official launcher lays them out in ~/.minecraft, and
- * starting it in this process's own JVM (OpenJDK's libjvm.so, dlopen'd).
+ * starting it in a JVM (OpenJDK's libjvm.so, dlopen'd): in a process of its
+ * own where Banana OS has processes (posix_spawn), else in this one.
  *
  * Accounts: offline only for now (any name, the UUID offline servers use). */
 #ifndef MCL_MC_H
@@ -47,8 +48,8 @@ const char* mc_java_home(void);
 /* LWJGL for Banana OS: LWJGL_HOME, ~/.minecraft/natives, lwjgl/ beside the JDK (/usr/java/lwjgl), /mnt/<disk>/lwjgl (NULL: none) */
 const char* mc_lwjgl_dir(void);
 /* Mesa's libOSMesa.so for the game: the system Mesa runtime (/lib, the mesa
- * package of Banana_OS-mesa.iso - its crocus/iris and VirGL drivers use the
- * GPU when there is one) before java.bpk's softpipe-only copy (NULL: none) */
+ * package) before java.bpk's copy in /usr/java/lib - the same build, with the
+ * GPU drivers (radeonsi, r600, iris, crocus, VirGL; softpipe without) (NULL: none) */
 const char* mc_gl_library(void);
 /* things that will stop the game, one per line (empty: none seen) */
 void mc_preflight(char* out, int cap);
@@ -58,6 +59,20 @@ int  mc_install(const char* id, char* err, int ecap);
 /* installs, then runs the game in this process (blocks until it ends):
  * 0, or -1 with err. The game's output goes to ~/.minecraft/logs/banana-launcher.log */
 int  mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap);
+/* installs, then starts the game in a process of its own: `self --run <file>`
+ * (self: mc_self; NULL: in this process). *pid: the game's process, or 0 when
+ * it could not be started that way and ran in this one (and has ended).
+ * 0, or -1 with err */
+int  mc_launch(const char* id, const char* user, int ram_mb, const char* self, int* pid, char* err, int ecap);
+/* waits for the game's process: 0 when it ended normally, or -1 with err */
+int  mc_wait(int pid, char* err, int ecap);
+/* asks the game's process to end (hard: at once) */
+int  mc_stop(int pid, int hard);
+/* this app's own program file, to start again with --run (NULL: not found) */
+const char* mc_self(const char* argv0);
+/* the --run side: runs the game a launcher described in `runfile` (the
+ * process's exit code: 0, 1 the game failed, 2 Java could not start) */
+int  mc_run(const char* runfile);
 
 /* the offline UUID of a player name (32 hex digits) */
 void mc_offline_uuid(const char* name, char out[33]);
