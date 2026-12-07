@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
     printf("%s\n", mc_progress.status);
     if (mc_install(argv[1], err, sizeof(err))) { printf("install: %s\n", err); return 1; }
     printf("installed %s: %d files, %lu MB this time\n", argv[1], mc_progress.total, mc_progress.bytes >> 20);
-    if (!mc_play(argv[1], "BananaTester", 1024, err, sizeof(err))) printf("game ended normally\n");
+    if (!mc_play(argv[1], "BananaTester", 1024, NULL, err, sizeof(err))) printf("game ended normally\n");
     else printf("game: %s\n", err);
     printf("log: %s\n", mc_log_path());
     return bad;

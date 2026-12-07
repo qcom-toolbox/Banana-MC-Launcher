@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
            mc_lwjgl_dir() ? mc_lwjgl_dir() : "-", pre);
     if (mc_load_manifest(err, sizeof(err))) printf("[mcplay] version list: %s\n", err);
     int t = banana_thread(watch, NULL);
-    int r = mc_play(version, name, ram, err, sizeof(err));
+    int r = mc_play(version, name, ram, NULL, err, sizeof(err));
     banana_sleep(1200);                                 /* (the log's last lines) */
     g_done = 1;
     if (t > 0) banana_join(t);

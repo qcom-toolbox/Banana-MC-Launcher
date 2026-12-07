@@ -2,11 +2,13 @@
  * assets) the way the official launcher lays them out in ~/.minecraft, and
  * starting it in this process's own JVM (OpenJDK's libjvm.so, dlopen'd).
  *
- * Accounts: offline only for now (any name, the UUID offline servers use). */
+ * Accounts: offline (any name, the UUID offline servers use) or a Microsoft
+ * account (msa.h). */
 #ifndef MCL_MC_H
 #define MCL_MC_H
 
 #include <banana.h>
+#include "msa.h"
 
 #define MC_JAVA_MAJOR 17                /* what Banana OS's OpenJDK port runs */
 
@@ -56,8 +58,10 @@ void mc_preflight(char* out, int cap);
 /* downloads what version `id` needs (skips what is there and whole) */
 int  mc_install(const char* id, char* err, int ecap);
 /* installs, then runs the game in this process (blocks until it ends):
- * 0, or -1 with err. The game's output goes to ~/.minecraft/logs/banana-launcher.log */
-int  mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap);
+ * 0, or -1 with err. The game's output goes to ~/.minecraft/logs/banana-launcher.log
+ * auth: a signed-in Microsoft account (msa.h: its name, UUID and token), or
+ * NULL for an offline player called user */
+int  mc_play(const char* id, const char* user, int ram_mb, const mc_auth_t* auth, char* err, int ecap);
 
 /* the offline UUID of a player name (32 hex digits) */
 void mc_offline_uuid(const char* name, char out[33]);

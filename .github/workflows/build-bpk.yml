@@ -38,8 +38,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends gcc gcc-multilib binutils make python3
 
+      - name: Microsoft sign-in against fake servers
+        run: sh test/msa.sh
+
       - name: Build
-        run: make BANANA_OS="$GITHUB_WORKSPACE/Banana-OS"
+        env:
+          MSA_CLIENT_ID: ${{ vars.MSA_CLIENT_ID }}
+        run: make BANANA_OS="$GITHUB_WORKSPACE/Banana-OS" MSA_CLIENT_ID="$MSA_CLIENT_ID"
 
       - name: Check the package
         run: |

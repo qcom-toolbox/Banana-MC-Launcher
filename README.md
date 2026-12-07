@@ -4,9 +4,43 @@ A desktop app for [Banana OS](https://github.com/qcom-toolbox/Banana-OS) that
 downloads Minecraft: Java Edition and starts it on Banana OS's OpenJDK 17 port.
 Separate from the OS tree: it is built with the SDK and installed like any `.bpk`.
 
-**Offline accounts only (for now):** type any player name (3-16 of `A-Z a-z 0-9 _`).
-The game gets the UUID offline-mode servers use. This is meant for testing the
-Java port; Microsoft sign-in comes later. Online servers will refuse offline players.
+**Two kinds of account** (the tabs above the name):
+
+- **Microsoft** - your real Minecraft: Java Edition account: your name, skin and
+  UUID, and online servers. Press *Sign in with Microsoft*: the launcher shows a
+  code (and puts it on the clipboard); open **microsoft.com/link** on any device,
+  enter it and sign in with the account that owns the game. The launcher goes on
+  by itself, and keeps you signed in (a fresh token at each Play; *Sign out*
+  forgets it). See [Microsoft accounts](#microsoft-accounts) - it needs an app ID.
+- **Offline** - any player name (3-16 of `A-Z a-z 0-9 _`), with the UUID
+  offline-mode servers use. For testing; online servers refuse offline players.
+
+## Microsoft accounts
+
+Signing in goes Microsoft (device code) -> Xbox Live -> XSTS -> Minecraft
+services -> your Minecraft profile (`src/msa.c`). Two things come from you:
+
+1. **An app registration's client ID.** Every launcher has its own; this one
+   cannot borrow another launcher's. In the [Azure portal](https://portal.azure.com)
+   (App registrations -> New registration): *Personal Microsoft accounts only*,
+   no redirect URI needed; under *Authentication*, **Allow public client flows: Yes**.
+   Copy the *Application (client) ID*.
+2. **Mojang's approval of that ID for the Minecraft API** - new app IDs are refused
+   by `login_with_xbox` until Mojang approves them ("Invalid app registration"):
+   request it with Microsoft's form at **https://aka.ms/mce-reviewappid**.
+
+Then give the launcher the ID, one of:
+
+- when building: `make MSA_CLIENT_ID=<the ID>` (the CI build takes it from the
+  repository variable `MSA_CLIENT_ID`);
+- in `~/.minecraft/banana-launcher.cfg`: a line `msa_client_id=<the ID>`;
+- in the environment: `MC_MSA_CLIENT_ID=<the ID>`.
+
+The account is kept in `~/.minecraft/banana-launcher-account.cfg` (only its owner
+can read it): the player name and UUID, the Minecraft token and Microsoft's refresh
+token. The tokens never go into the log - `banana-launcher.log` shows `(hidden)`.
+What can go wrong is said plainly: no Xbox profile yet, a child account, an
+account that does not own the game, an app ID Mojang has not approved.
 
 ## What it does
 
@@ -112,6 +146,7 @@ sh test/get-jdk.sh                                # Temurin 17 (checksum-checked
 JAVA_HOME=... sh test/run-host.sh                 # hashes and names only
 JAVA_HOME=... sh test/run-host.sh 1.20.4 skip     # + install and start (skip: no asset files)
 sh test/show-log.sh                               # the arguments used and the first error
+sh test/msa.sh                                    # Microsoft sign-in against fake servers (no JDK needed)
 ```
 
 On Linux the game gets just as far as on Banana OS: it stops at
@@ -120,8 +155,9 @@ On Linux the game gets just as far as on Banana OS: it stops at
 ## Layout
 
 ```
-src/main.c   the window: version list, name, memory, Play / Download, progress, log
+src/main.c   the window: version list, account (Offline / Microsoft), memory, Play / Download, progress, log
 src/mc.c     versions, downloads, rules, arguments, starting the JVM
+src/msa.c    Microsoft sign-in (device code, Xbox Live, XSTS, Minecraft) and the saved account
 src/json.c   a small JSON reader
 src/hash.c   MD5 (offline UUIDs) and SHA-1 (download checks)
 test/        the Linux test harness

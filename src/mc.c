@@ -881,7 +881,12 @@ typedef struct {
 
 static void log_line(FILE* f, const char* what, const strv* a) {
     fprintf(f, "%s:\n", what);
-    for (int i = 0; i < a->n; i++) fprintf(f, "  %s\n", a->v[i]);
+    for (int i = 0; i < a->n; i++) {
+        /* (a Microsoft account's token never goes into the log: it is shown,
+         * and people share it to report problems) */
+        int secret = i > 0 && a->v[i - 1] && (!strcmp(a->v[i - 1], "--accessToken") || !strcmp(a->v[i - 1], "--session"));
+        fprintf(f, "  %s\n", secret && strcmp(a->v[i], "0") ? "(hidden)" : a->v[i]);
+    }
 }
 
 /* System.out and System.err to the log file */
@@ -955,9 +960,11 @@ static void* run_jvm(void* arg) {
 
 static int jvm_started;
 
-int mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap) {
+int mc_play(const char* id, const char* user, int ram_mb, const mc_auth_t* auth, char* err, int ecap) {
     if (jvm_started) { snprintf(err, (size_t)ecap, "Java runs once per launcher: close the launcher and open it again"); return -1; }
-    if (!mc_valid_name(user)) { snprintf(err, (size_t)ecap, "the name must be 3-16 letters, digits or _"); return -1; }
+    int msa = auth && auth->token[0];                   /* a Microsoft account: its name, UUID and token */
+    if (msa) user = auth->name;
+    if (!msa && !mc_valid_name(user)) { snprintf(err, (size_t)ecap, "the name must be 3-16 letters, digits or _"); return -1; }
     const char* jh = mc_java_home();
     if (!jh) { snprintf(err, (size_t)ecap, "no Java: install java.bpk (pkg install java.bpk) - it goes to /usr/java"); return -1; }
     if (sizeof(void*) != 8) { snprintf(err, (size_t)ecap, "Java needs the 64-bit Banana OS"); return -1; }
@@ -971,7 +978,12 @@ int mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap) {
     if (!main_class) { plan_free(&p); snprintf(err, (size_t)ecap, "%s has no mainClass", id); return -1; }
 
     char uuid[33], natives[300], assets[300], game_assets[400], libdir[300], resources[300];
-    mc_offline_uuid(user, uuid);
+    if (msa) snprintf(uuid, sizeof(uuid), "%s", auth->uuid);
+    else mc_offline_uuid(user, uuid);
+    /* (old versions take one "token:<access token>:<uuid>" session argument) */
+    static char session[sizeof(auth->token) + 64];
+    if (msa) snprintf(session, sizeof(session), "token:%s:%s", auth->token, uuid);
+    else snprintf(session, sizeof(session), "0");
     /* natives_directory: where the game's libraries unpack what they extract
      * (JNA, netty: jna.tmpdir...) - ~/.minecraft/natives, writable. LWJGL
      * itself loads from its folder (the -D options further down) */
@@ -997,9 +1009,9 @@ int mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap) {
         { "auth_player_name", user },          { "version_name", id },
         { "game_directory", mc_root },         { "assets_root", assets },
         { "game_assets", game_assets },        { "assets_index_name", p.assets_id },
-        { "auth_uuid", uuid },                 { "auth_access_token", "0" },
-        { "auth_session", "0" },               { "clientid", "0" },
-        { "auth_xuid", "0" },                  { "user_type", "legacy" },
+        { "auth_uuid", uuid },                 { "auth_access_token", msa ? auth->token : "0" },
+        { "auth_session", session },           { "clientid", msa && msa_client_id()[0] ? msa_client_id() : "0" },
+        { "auth_xuid", "0" },                  { "user_type", msa ? "msa" : "legacy" },
         { "version_type", vtype },             { "user_properties", "{}" },
         { "natives_directory", natives },      { "launcher_name", LAUNCHER_NAME },
         { "launcher_version", LAUNCHER_VER },  { "classpath", p.classpath },
@@ -1070,7 +1082,8 @@ int mc_play(const char* id, const char* user, int ram_mb, char* err, int ecap) {
 
     FILE* lf = fopen(g_log, "w");
     if (lf) {
-        fprintf(lf, "Banana OS Minecraft launcher %s - %s as %s (offline), JDK %s\n", LAUNCHER_VER, id, user, jh);
+        fprintf(lf, "Banana OS Minecraft launcher %s - %s as %s (%s), JDK %s\n", LAUNCHER_VER, id, user,
+                msa ? "Microsoft account" : "offline", jh);
         const char* gl = getenv("BGL3_LIBRARY");
         if (gl && gl[0]) fprintf(lf, "OpenGL: %s\n", gl);
         log_line(lf, "JVM options", &r.jvm);

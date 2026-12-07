@@ -1,11 +1,12 @@
-/* Minecraft launcher for Banana OS: pick a version and a player name, press
- * Play. Downloads the game into ~/.minecraft and runs it in this app's own
- * JVM (OpenJDK 17 from ports/openjdk). Offline accounts only for now. */
+/* Minecraft launcher for Banana OS: pick a version, an offline player name or
+ * a Microsoft account, press Play. Downloads the game into ~/.minecraft and
+ * runs it in this app's own JVM (OpenJDK 17 from ports/openjdk). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <banana.h>
 #include "mc.h"
+#include "msa.h"
 
 #define C_BG      0x15181Du
 #define C_HEAD    0x1C2128u
@@ -44,6 +45,13 @@ static char name[17] = "BananaPlayer";
 static char sel_id[64] = "1.20.4";
 static int  ram = 2048;
 static int  snapshots;
+static int  use_ms;                     /* 1: the Microsoft account, 0: offline */
+
+/* the Microsoft account (msa.h) and signing in */
+static mc_auth_t acct;
+static msa_device_t dev;
+enum { SI_NONE, SI_CODE, SI_WAIT };
+static volatile int signing;            /* SI_*: a sign-in running in its thread */
 
 /* the list as shown */
 static int shown[4096], nshown, sel = -1, scroll;
@@ -104,6 +112,8 @@ static void load_cfg(void) {
         else if (!strcmp(line, "version") && v[0]) snprintf(sel_id, sizeof(sel_id), "%s", v);
         else if (!strcmp(line, "ram")) { int r = atoi(v); if (r >= 512 && r <= 16384) ram = r; }
         else if (!strcmp(line, "snapshots")) snapshots = atoi(v) != 0;
+        else if (!strcmp(line, "account")) use_ms = !strcmp(v, "microsoft");
+        else if (!strcmp(line, "msa_client_id")) msa_set_client_id(v);
     }
     fclose(f);
 }
@@ -113,7 +123,9 @@ static void save_cfg(void) {
     cfg_path(p, sizeof(p));
     FILE* f = fopen(p, "w");
     if (!f) return;
-    fprintf(f, "name=%s\nversion=%s\nram=%d\nsnapshots=%d\n", name, sel_id, ram, snapshots);
+    fprintf(f, "name=%s\nversion=%s\nram=%d\nsnapshots=%d\naccount=%s\n", name, sel_id, ram, snapshots,
+            use_ms ? "microsoft" : "offline");
+    if (msa_client_id()[0] && !getenv("MC_MSA_CLIENT_ID")) fprintf(f, "msa_client_id=%s\n", msa_client_id());
     fclose(f);
 }
 
@@ -169,10 +181,64 @@ static int bg_manifest(void* a) {
 
 static int g_play;     /* 1: play, 0: download only */
 
+static int busy_state(void) { return g_state == ST_BUSY || g_state == ST_RUNNING || g_state == ST_LOADING; }
+
+/* signing in with Microsoft: a code, then waiting for the user to enter it */
+static int bg_signin(void* a) {
+    (void)a;
+    char err[300] = "";
+    signing = SI_CODE;
+    if (msa_device_begin(&dev, err, sizeof(err))) {
+        snprintf(g_msg, sizeof(g_msg), "%s", err);
+        g_state = ST_ERROR;
+        signing = SI_NONE;
+        return 0;
+    }
+    banana_copy(dev.user_code);                         /* (to paste on the page) */
+    signing = SI_WAIT;
+    for (;;) {
+        banana_sleep((unsigned)dev.interval * 1000u);
+        if (signing != SI_WAIT) return 0;               /* (cancelled) */
+        mc_auth_t na = acct;
+        int r = msa_device_poll(&dev, &na, err, sizeof(err));
+        if (r > 0) continue;
+        if (r == 0) {
+            acct = na;
+            msa_save(mc_root, &acct);
+            snprintf(g_msg, sizeof(g_msg), "Signed in as %s.", acct.name);
+            if (g_state == ST_ERROR) g_state = ST_IDLE;
+        } else {
+            snprintf(g_msg, sizeof(g_msg), "%s", err);
+            g_state = ST_ERROR;
+        }
+        signing = SI_NONE;
+        return 0;
+    }
+}
+
+static void sign_in(void) {
+    if (signing || busy_state()) return;
+    g_msg[0] = 0;
+    if (g_state == ST_ERROR) g_state = ST_IDLE;
+    if (banana_thread(bg_signin, NULL) < 0) { snprintf(g_msg, sizeof(g_msg), "Cannot start a thread."); g_state = ST_ERROR; }
+}
+
+static void sign_out(void) {
+    signing = SI_NONE;
+    msa_forget(mc_root, &acct);
+    snprintf(g_msg, sizeof(g_msg), "Signed out.");
+}
+
 static int bg_play(void* a) {
     (void)a;
     char err[300] = "";
-    int r = g_play ? mc_play(sel_id, name, ram, err, sizeof(err)) : mc_install(sel_id, err, sizeof(err));
+    int r = 0;
+    if (g_play && use_ms) {                             /* a fresh Minecraft token, if the one saved ends soon */
+        mc_status("Signing in to Minecraft...");
+        r = msa_ready(&acct, err, sizeof(err));
+        if (!r) msa_save(mc_root, &acct);
+    }
+    if (!r) r = g_play ? mc_play(sel_id, name, ram, use_ms ? &acct : NULL, err, sizeof(err)) : mc_install(sel_id, err, sizeof(err));
     if (r) {
         snprintf(g_msg, sizeof(g_msg), "%s", err);
         g_state = ST_ERROR;
@@ -193,7 +259,12 @@ static void start(int play) {
         g_state = ST_ERROR;
         return;
     }
-    if (play && !mc_valid_name(name)) {
+    if (play && use_ms && !acct.refresh[0]) {
+        snprintf(g_msg, sizeof(g_msg), "Sign in with Microsoft first (or switch to Offline).");
+        g_state = ST_ERROR;
+        return;
+    }
+    if (play && !use_ms && !mc_valid_name(name)) {
         snprintf(g_msg, sizeof(g_msg), "The player name must be 3-16 letters, digits or _.");
         g_state = ST_ERROR;
         return;
@@ -263,6 +334,7 @@ static int y_play(void)  { return y_ram() + 32 + 22; }
 static int y_prog(void)  { return y_play() + 50 + 14; }
 
 static int busy(void) { return g_state == ST_BUSY || g_state == ST_RUNNING || g_state == ST_LOADING; }
+#define TAB_W 96
 
 static void draw(void) {
     bwin_clear(&win, C_BG);
@@ -277,10 +349,11 @@ static void draw(void) {
     bwin_fill_rect(&win, PAD + 18, 24, 5, 8, 0x7A5230u);
     text(PAD + 40, 12, BOLD, 20, "Minecraft", C_TEXT);
     text(PAD + 40, 36, SANS, 12, "Launcher for Banana OS", C_DIM);
-    const char* pill = "OFFLINE MODE";
+    int ms_in = use_ms && acct.refresh[0];
+    const char* pill = !use_ms ? "OFFLINE MODE" : ms_in ? "MICROSOFT ACCOUNT" : "NOT SIGNED IN";
     int pw = text_w(BOLD, 11, pill) + 20;
-    bwin_fill_rect(&win, win.w - PAD - pw, 20, pw, 22, 0x4A3B12u);
-    text(win.w - PAD - pw + 10, 23, BOLD, 11, pill, C_WARN);
+    bwin_fill_rect(&win, win.w - PAD - pw, 20, pw, 22, !use_ms ? 0x4A3B12u : ms_in ? 0x1F4A2Au : 0x4A2020u);
+    text(win.w - PAD - pw + 10, 23, BOLD, 11, pill, !use_ms ? C_WARN : ms_in ? 0xA8E6A0u : C_ERR);
 
     /* versions */
     int lx = PAD, ly = HEAD_H + PAD, lh = list_rows() * ROW_H;
@@ -308,14 +381,38 @@ static void draw(void) {
     if (snapshots) text(lx + 4, cy, BOLD, 12, "x", 0xFFFFFFu);
     text(lx + 24, cy, SANS, 13, "Show snapshots", C_TEXT);
 
-    /* player name */
+    /* the account: Offline (a name) or Microsoft */
     int y = y_name();
-    text(RX, y - 20, SANS, 12, "Player name (offline)", C_DIM);
-    bwin_fill_rect(&win, RX, y, RW, 32, C_FIELD);
-    bwin_rect(&win, RX, y, RW, 32, name_focus ? C_ACCENT : C_LINE);
-    text(RX + 10, y + 8, SANS, 14, name, mc_valid_name(name) ? C_TEXT : C_ERR);
-    if (name_focus && (banana_ticks() / 500) % 2 == 0)
-        bwin_fill_rect(&win, RX + 11 + text_w(SANS, 14, name), y + 7, 2, 18, C_TEXT);
+    bwin_fill_rect(&win, RX, y - 26, TAB_W, 22, use_ms ? C_ROW_HI : C_SEL);
+    text(RX + (TAB_W - text_w(BOLD, 12, "Offline")) / 2, y - 23, BOLD, 12, "Offline", use_ms ? C_DIM : C_TEXT);
+    bwin_fill_rect(&win, RX + TAB_W + 4, y - 26, TAB_W, 22, use_ms ? C_SEL : C_ROW_HI);
+    text(RX + TAB_W + 4 + (TAB_W - text_w(BOLD, 12, "Microsoft")) / 2, y - 23, BOLD, 12, "Microsoft", use_ms ? C_TEXT : C_DIM);
+    if (!use_ms) {
+        bwin_fill_rect(&win, RX, y, RW, 32, C_FIELD);
+        bwin_rect(&win, RX, y, RW, 32, name_focus ? C_ACCENT : C_LINE);
+        text(RX + 10, y + 8, SANS, 14, name, mc_valid_name(name) ? C_TEXT : C_ERR);
+        if (name_focus && (banana_ticks() / 500) % 2 == 0)
+            bwin_fill_rect(&win, RX + 11 + text_w(SANS, 14, name), y + 7, 2, 18, C_TEXT);
+    } else if (signing == SI_WAIT) {
+        /* the code to enter at microsoft.com/link (also on the clipboard) */
+        bwin_fill_rect(&win, RX, y, RW, 32, C_FIELD);
+        bwin_rect(&win, RX, y, RW, 32, C_ACCENT);
+        text(RX + 10, y + 7, BOLD, 16, dev.user_code, 0xFFFFFFu);
+        snprintf(s, sizeof(s), "at %s", dev.uri);
+        text_fit(RX + 20 + text_w(BOLD, 16, dev.user_code), y + 10, SANS, 12, s, RW - 100 - text_w(BOLD, 16, dev.user_code), C_DIM);
+        button(RX + RW - 72, y + 4, 68, 24, "Cancel", C_ROW_HI, C_TEXT, 12);
+    } else if (signing == SI_CODE) {
+        bwin_fill_rect(&win, RX, y, RW, 32, C_FIELD);
+        text(RX + 10, y + 8, SANS, 13, "Asking Microsoft for a code...", C_DIM);
+    } else if (acct.refresh[0]) {
+        bwin_fill_rect(&win, RX, y, RW, 32, C_FIELD);
+        bwin_rect(&win, RX, y, RW, 32, C_LINE);
+        snprintf(s, sizeof(s), "%s", acct.name);
+        text(RX + 10, y + 8, BOLD, 14, s, C_TEXT);
+        button(RX + RW - 84, y + 4, 80, 24, "Sign out", C_ROW_HI, C_TEXT, 12);
+    } else {
+        button(RX, y, RW, 32, "Sign in with Microsoft", C_ACCENT, 0xFFFFFFu, 14);
+    }
 
     /* memory */
     y = y_ram();
@@ -363,6 +460,17 @@ static void draw(void) {
     if (box_h < 40) return;
     bwin_fill_rect(&win, RX, y, RW, box_h, C_FIELD);
     int ty = y + 8;
+    if (use_ms && signing == SI_WAIT) {
+        text(RX + 10, ty, BOLD, 12, "Sign in with your Microsoft account:", C_TEXT);
+        ty += 22;
+        snprintf(s, sizeof(s), "1. On any device, open %s", dev.uri);
+        text_fit(RX + 10, ty, SANS, 12, s, RW - 20, C_DIM); ty += 18;
+        snprintf(s, sizeof(s), "2. Enter the code %s (it is on the clipboard)", dev.user_code);
+        text_fit(RX + 10, ty, SANS, 12, s, RW - 20, C_DIM); ty += 18;
+        text_fit(RX + 10, ty, SANS, 12, "3. Sign in with the account that owns Minecraft.", RW - 20, C_DIM); ty += 18;
+        text_fit(RX + 10, ty, SANS, 12, "This window carries on by itself once you have.", RW - 20, C_DIM);
+        return;
+    }
     if (g_state == ST_IDLE || g_state == ST_LOADING || (!logtail[0] && g_pre[0])) {
         if (g_pre[0]) {
             text(RX + 10, ty, BOLD, 12, "Before the game can run:", C_WARN);
@@ -404,7 +512,15 @@ static void draw(void) {
 /* ── input ─────────────────────────────────────────────────────────── */
 
 static void click(int mx, int my) {
-    name_focus = in(mx, my, RX, y_name(), RW, 32);
+    name_focus = !use_ms && in(mx, my, RX, y_name(), RW, 32);
+    int yn = y_name();
+    if (in(mx, my, RX, yn - 26, TAB_W, 22) && !busy()) { use_ms = 0; signing = SI_NONE; save_cfg(); return; }
+    if (in(mx, my, RX + TAB_W + 4, yn - 26, TAB_W, 22) && !busy()) { use_ms = 1; save_cfg(); return; }
+    if (use_ms && !busy()) {
+        if (signing == SI_WAIT && in(mx, my, RX + RW - 72, yn + 4, 68, 24)) { signing = SI_NONE; g_msg[0] = 0; return; }
+        if (!signing && acct.refresh[0] && in(mx, my, RX + RW - 84, yn + 4, 80, 24)) { sign_out(); return; }
+        if (!signing && !acct.refresh[0] && in(mx, my, RX, yn, RW, 32)) { sign_in(); return; }
+    }
     int ly = HEAD_H + PAD, lh = list_rows() * ROW_H;
     if (in(mx, my, PAD, ly, LIST_W, lh) && !busy()) { select_row(scroll + (my - ly) / ROW_H); return; }
     if (in(mx, my, PAD, ly + lh + 8, LIST_W, 24) && !busy()) { snapshots = !snapshots; filter_list(); return; }
@@ -455,6 +571,7 @@ int main(void) {
         g_state = ST_ERROR;
     } else {
         load_cfg();
+        msa_load(mc_root, &acct);
         mc_preflight(g_pre, sizeof(g_pre));
         if (banana_thread(bg_manifest, NULL) < 0) bg_manifest(NULL);
     }

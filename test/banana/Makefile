@@ -8,7 +8,7 @@ TITLE       = mcplay
 VERSION     = 0.1
 TYPE        = console
 DESCRIPTION = Minecraft launcher test: install and start a version from the shell
-SRCS        = mcplay.c ../../src/mc.c ../../src/json.c ../../src/hash.c
+SRCS        = mcplay.c ../../src/mc.c ../../src/msa.c ../../src/json.c ../../src/hash.c
 CFLAGS      = -I$(BANANA_OS)/ports/openjdk/include -I../../src
 
 LIBS_i686   = $(shell gcc -m32 -print-libgcc-file-name)
